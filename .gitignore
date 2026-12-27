@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+build/
+work/
+data/
+models/
+venv/
+.venv/
+*.xxqtrc
+*.xxqf1
+*.bin
+*.npz
+*.log
+*.curve.json
+manifest*.json
+history.jsonl
