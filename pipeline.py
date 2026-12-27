@@ -79,11 +79,11 @@ def main():
     test_tr = traces / "decode_test_v2.xxqtrc"
 
     if not args.skip_collect:
-        run([sys.executable, str(ROOT / "collect_traces.py"), "--mode", "prefill", "--xxq-dir", args.xxq_dir,
+        run([py, str(ROOT / "collect_traces.py"), "--mode", "prefill", "--xxq-dir", args.xxq_dir,
              "--model", args.model, "--out", str(pf_tr), "--prefill-tokens", str(args.prefill_tokens)])
-        run([sys.executable, str(ROOT / "collect_traces.py"), "--mode", "decode-val", "--xxq-dir", args.xxq_dir,
+        run([py, str(ROOT / "collect_traces.py"), "--mode", "decode-val", "--xxq-dir", args.xxq_dir,
              "--model", args.model, "--out", str(val_tr), "--max-new", str(args.max_new)])
-        run([sys.executable, str(ROOT / "collect_traces.py"), "--mode", "decode-test", "--xxq-dir", args.xxq_dir,
+        run([py, str(ROOT / "collect_traces.py"), "--mode", "decode-test", "--xxq-dir", args.xxq_dir,
              "--model", args.model, "--out", str(test_tr), "--max-new", str(args.max_new)])
 
     # Stage 1 pretrain once on expanded multi-repo prefill corpus.
@@ -104,7 +104,7 @@ def main():
     for r in range(min(args.rounds, 4)):
         rf = traces / f"decode_round{r}.xxqtrc"
         if not args.skip_collect:
-            run([sys.executable, str(ROOT / "collect_traces.py"), "--mode", "decode-round", "--round", str(r),
+            run([py, str(ROOT / "collect_traces.py"), "--mode", "decode-round", "--round", str(r),
                  "--xxq-dir", args.xxq_dir, "--model", args.model, "--out", str(rf), "--max-new", str(args.max_new)])
         if not rf.is_file():
             raise SystemExit(f"missing round trace {rf}")
