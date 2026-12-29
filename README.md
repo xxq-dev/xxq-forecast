@@ -35,3 +35,16 @@ Serve with the best exported model:
 - `train_forecaster.cu` — native CUDA trainer (multi-trace input, zero PyTorch deps, `--init` two-stage fine-tuning, `--use-route` v3 features)
 - `sim_cache.py` — 3-tier cache simulator matching `xxq` (`VRAM` forecast + `RAM` LFU-32 LRU-tail) at `200K / 300K / 512K`
 - `pipeline.py` — orchestrates multi-round collection, Stage 1 pretrain + Stage 2 replay fine-tune, sim evaluation, and plateau stop
+- `eval_accuracy.py` — held-out BCE/AUC/top-k and future-capture evaluation on an `XXQTRC1` trace
+
+## v4 capacity fine-tune
+
+`train_forecaster.cu --init` now supports widening `--embed-dim` / `--width` by copying the
+overlapping tensor prefix and zero-initializing new columns, so a converged model can be
+continued with a higher-rank context/route embedding without discarding its weights.
+Fine-tuning v3_r1 at `--embed-dim 256 --width 64` (lr 2.5e-4, `--use-route`) is the best
+validated configuration so far: validation weighted BCE `0.09931`, held-out test top-8 recall
+`0.499`, future capture@512/1024 `0.5216 / 0.6875`, ~5.8 ms/window CPU (background thread).
+Further capacity (D=512, W=128), router-weight features (`--use-rw`), per-layer MLPs and
+per-pair linear heads did not improve held-out accuracy at matched training budget; the
+remaining gap is dominated by inherent uncertainty of future-token routing, not model width.

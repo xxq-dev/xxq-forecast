@@ -1011,10 +1011,32 @@ static void load_xxqf2_init(const std::string& path, const std::vector<Param*>& 
         std::memcpy(&nlen, buf.data() + pos, 2); ndim = buf[pos + 2]; pos += 4;
         std::string name(reinterpret_cast<const char*>(buf.data() + pos), nlen); pos += nlen;
         size_t cnt = 1;
-        for (uint8_t d = 0; d < ndim; ++d) { uint32_t s; std::memcpy(&s, buf.data() + pos, 4); pos += 4; cnt *= s; }
+        std::vector<uint32_t> hm(ndim);
+        for (uint8_t d = 0; d < ndim; ++d) {
+            uint32_t s; std::memcpy(&s, buf.data() + pos, 4); pos += 4; cnt *= s; hm[d] = s;
+        }
         for (Param* p : params) {
-            if (p->name == name && p->count == cnt) {
+            if (p->name != name) continue;
+            if (p->count == cnt) {
                 ck(cudaMemcpy(p->d, buf.data() + pos, cnt * 4, cudaMemcpyHostToDevice), "init h2d");
+            } else if ((int)p->shape.size() == (int)ndim) {
+                // Copy the overlapping prefix along the last dimension (widening embed dim).
+                bool prefix_ok = true;
+                for (int d = 0; d + 1 < ndim; ++d)
+                    if (p->shape[d] != hm[d]) prefix_ok = false;
+                if (prefix_ok && ndim >= 2) {
+                    size_t old_last = hm[ndim - 1], new_last = p->shape[ndim - 1];
+                    size_t copy_last = std::min(old_last, new_last);
+                    size_t rows = cnt / (old_last ? old_last : 1);
+                    if (old_last > 0 && rows * new_last == p->count) {
+                        std::vector<float> tmp(p->count, 0.0f);
+                        const float* od = reinterpret_cast<const float*>(buf.data() + pos);
+                        for (size_t r = 0; r < rows; ++r)
+                            for (size_t c = 0; c < copy_last; ++c)
+                                tmp[r * new_last + c] = od[r * old_last + c];
+                        ck(cudaMemcpy(p->d, tmp.data(), p->count * 4, cudaMemcpyHostToDevice), "init h2d widened");
+                    }
+                }
             }
         }
         pos += cnt * 4;
