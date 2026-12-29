@@ -144,14 +144,15 @@ def load_trace(path: str, group_rows: int = 1, max_records: int = 0) -> TraceDat
 def save_model(path: str, cfg: dict, tensors: dict):
     """Write compact flat FP32 XXQF1 binary loaded by C++ ExpertForecaster.
 
-    cfg keys: n_layers, n_experts, ctx_dim, embed_dim, width, n_topic, use_rw,
-              hl_min, hl_max, w_r2, w_r3, w_r4, swap_theta
+    cfg keys: n_layers, n_experts, ctx_dim, embed_dim, width, n_topic, use_rw, use_route,
+              hl_min, hl_max, w_r1, w_r2, w_r3, w_r4
     """
     n_tensors = len(tensors)
-    flags = 1 if cfg.get("use_rw", False) else 0
+    use_route = bool(cfg.get("use_route", False))
+    flags = (1 if cfg.get("use_rw", False) else 0) | (2 if use_route else 0)
     hdr = struct.pack(
         "<8I6fI",
-        MODEL_VERSION,
+        MODEL_VERSION + 1 if use_route else MODEL_VERSION,
         int(cfg["n_layers"]),
         int(cfg["n_experts"]),
         int(cfg["ctx_dim"]),
@@ -188,7 +189,7 @@ def load_model(path: str) -> tuple[dict, dict]:
     if hashlib.sha256(data[40:]).digest() != digest:
         raise ValueError(f"{path}: checksum mismatch")
     (ver, nl, ne, cd, ed, w, nt, flags, hl_min, hl_max, w1, w2, w3, w4, n_t) = struct.unpack_from("<8I6fI", data, 40)
-    if ver != MODEL_VERSION:
+    if ver not in (MODEL_VERSION, MODEL_VERSION + 1):
         raise ValueError(f"{path}: unsupported version {ver}")
     pos = 40 + struct.calcsize("<8I6fI")
     tensors = {}
@@ -205,7 +206,8 @@ def load_model(path: str) -> tuple[dict, dict]:
         tensors[name] = arr
     cfg = dict(
         n_layers=nl, n_experts=ne, ctx_dim=cd, embed_dim=ed, width=w, n_topic=nt,
-        use_rw=bool(flags & 1), hl_min=hl_min, hl_max=hl_max, w_r1=w1, w_r2=w2, w_r3=w3, w_r4=w4,
+        use_rw=bool(flags & 1), use_route=bool(flags & 2), version=ver,
+        hl_min=hl_min, hl_max=hl_max, w_r1=w1, w_r2=w2, w_r3=w3, w_r4=w4,
     )
     return cfg, tensors
 
@@ -227,6 +229,7 @@ class NumpyForecaster:
         self.w = tensors
         self.n_pairs = cfg["n_layers"] * cfg["n_experts"]
         self.use_rw = bool(cfg.get("use_rw", False))
+        self.use_route = bool(cfg.get("use_route", False))
         hl = np.clip(np.exp(self.w["theta"]), cfg["hl_min"], cfg["hl_max"])
         self.alpha = np.repeat(ema_step(hl).astype(np.float32), cfg["n_experts"], axis=0)
         self.topic_step = ema_step(self.w["topic_hls"]).astype(np.float32)
@@ -276,6 +279,10 @@ class NumpyForecaster:
     def forecast(self) -> np.ndarray:
         w, c = self.w, self.ctx
         dirs = np.einsum("c,rcd->rd", c, w["U"], optimize=True)
+        if self.use_route:
+            mix = w["route_mix"]
+            wr = mix[:, :N_EMA] @ self.ema.T + mix[:, N_EMA:N_EMA + 1] * self.share[None, :]
+            dirs = dirs + wr.astype(np.float32) @ w["R"]
         scores = w["E"] @ dirs.T
         age = np.where(self.last_use >= 0, np.minimum(self.t - self.last_use, AGE_CAP), AGE_CAP)
         feats = [

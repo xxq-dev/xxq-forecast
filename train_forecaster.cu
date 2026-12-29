@@ -28,6 +28,7 @@ constexpr char kModelMagic[8] = {'X', 'X', 'Q', 'F', '1', '\0', '\0', '\0'};
 constexpr uint32_t kModelVersion = 2;
 constexpr int kNEma = 5;
 constexpr int kNRanges = 4;
+constexpr int kRouteMix = kNEma + 1;  // 5 EMAs + current-window share
 constexpr int kHorizon = 64;
 constexpr int kAgeCap = 4096;
 constexpr int kReqAgeCap = 65536;
@@ -549,6 +550,64 @@ __global__ void k_dirs_bwd_U(int S, int C, int D, const float* ctx, const float*
     gU[r * C * D + idx] += acc;
 }
 
+// Route co-occurrence context: rd[s, r, d] = sum_p w(s,p,r) * R[p,d],
+// w(s,p,r) = sum_k mix[r,k]*ema[s,p,k] + mix[r,kNEma]*share[s,p].
+__global__ void k_route_dirs_fwd(int S, int P, int D, const float* ema, const float* share,
+                                 const float* mix, const float* R, float* rd) {
+    int s = blockIdx.x, r = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= D) return;
+    const float* mrow = mix + r * kRouteMix;
+    const float* es = ema + (size_t)s * P * kNEma;
+    const float* shs = share + (size_t)s * P;
+    float acc = 0.0f;
+    for (int p = 0; p < P; ++p) {
+        const float* ep = es + (size_t)p * kNEma;
+        float w = mrow[kNEma] * shs[p];
+        for (int k = 0; k < kNEma; ++k) w += mrow[k] * ep[k];
+        acc += w * R[(size_t)p * D + d];
+    }
+    rd[(s * kNRanges + r) * D + d] = acc;
+}
+
+__global__ void k_route_dirs_bwd_R(int S, int P, int D, const float* ema, const float* share,
+                                   const float* mix, const float* d_rd, float* gR) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P * D) return;
+    int p = idx / D, d = idx % D;
+    float acc = 0.0f;
+    for (int r = 0; r < kNRanges; ++r) {
+        const float* mrow = mix + r * kRouteMix;
+        for (int s = 0; s < S; ++s) {
+            const float* ep = ema + ((size_t)s * P + p) * kNEma;
+            float w = mrow[kNEma] * share[(size_t)s * P + p];
+            for (int k = 0; k < kNEma; ++k) w += mrow[k] * ep[k];
+            acc += w * d_rd[(s * kNRanges + r) * D + d];
+        }
+    }
+    gR[idx] += acc;
+}
+
+__global__ void k_route_dirs_bwd_mix(int S, int P, int D, const float* ema, const float* share,
+                                     const float* R, const float* d_rd, float* gmix) {
+    int s = blockIdx.x, r = blockIdx.y;
+    __shared__ float acc[kRouteMix];
+    int tid = threadIdx.x;
+    if (tid < kRouteMix) acc[tid] = 0.0f;
+    __syncthreads();
+    const float* drd = d_rd + (s * kNRanges + r) * D;
+    for (int p = tid; p < P; p += blockDim.x) {
+        float dot = 0.0f;
+        const float* rp = R + (size_t)p * D;
+        for (int d = 0; d < D; ++d) dot += drd[d] * rp[d];
+        const float* ep = ema + ((size_t)s * P + p) * kNEma;
+        for (int k = 0; k < kNEma; ++k) atomicAdd(&acc[k], dot * ep[k]);
+        atomicAdd(&acc[kNEma], dot * share[(size_t)s * P + p]);
+    }
+    __syncthreads();
+    if (tid < kRouteMix) atomicAdd(&gmix[r * kRouteMix + tid], acc[tid]);
+}
+
 // FiLM fwd: f1_h = relu(ctx @ W1^T + b1), fg = f1_h @ W2^T + b2
 __global__ void k_film_fwd(int S, int C, int W, const float* ctx, const float* W1, const float* b1,
                            const float* W2, const float* b2, float* f1_h, float* fg) {
@@ -614,7 +673,8 @@ __global__ void k_pair_fwd(
     int S, int P, int E, int D, int W, int mlp_in, int use_rw,
     const float* ema, const float* rw_ema, const int32_t* last_use, const float* share,
     const float* last_rw, const int32_t* clock_s, const float* rank_log,
-    const float* shared_in, const float* dirs, const float* Em, const float* bm,
+    const float* shared_in, const float* dirs, const float* route_dirs, int use_route,
+    const float* Em, const float* bm,
     const float* fg, const float* M0, const float* mb0, const float* M2, const float* mb2,
     const float* M4, const float* mb4,
     const float* tgt, const uint8_t* valid, const float* rw_w, float inv_denom,
@@ -629,6 +689,10 @@ __global__ void k_pair_fwd(
         const float* dr = dirs + (s * 4 + r) * D;
         float a = 0.0f;
         for (int d = 0; d < D; ++d) a += Ep[d] * dr[d];
+        if (use_route) {
+            const float* rr = route_dirs + (s * 4 + r) * D;
+            for (int d = 0; d < D; ++d) a += Ep[d] * rr[d];
+        }
         sc[r] = a;
     }
     float x[kMaxMlpIn];
@@ -702,12 +766,13 @@ __global__ void k_pair_bwd(
     const float* ema, const float* ema_g, const float* rw_ema, const float* rw_g,
     const int32_t* last_use, const float* share, const float* last_rw,
     const int32_t* clock_s, const float* rank_log, const float* shared_in,
-    const float* dirs, const float* Em, const float* fg,
+    const float* dirs, const float* route_dirs, const float* R, const float* route_mix, int use_route,
+    const float* Em, const float* fg,
     const float* M0, const float* M2, const float* M4,
     const float* z0_buf, const float* h0_buf, const float* h1_buf, const float* dlogits_buf,
     const float* theta,
     float* gE, float* gb, float* gM0, float* gmb0, float* gM2, float* gmb2,
-    float* gM4, float* gmb4, float* dfg, float* d_dirs, float* gtheta) {
+    float* gM4, float* gmb4, float* dfg, float* d_dirs, float* d_route_dirs, float* gtheta) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= S * P) return;
     int s = idx / P, p = idx % P;
@@ -720,6 +785,10 @@ __global__ void k_pair_bwd(
         const float* dr = dirs + (s * 4 + r) * D;
         float a = 0.0f;
         for (int d = 0; d < D; ++d) a += Ep[d] * dr[d];
+        if (use_route) {
+            const float* rr = route_dirs + (s * 4 + r) * D;
+            for (int d = 0; d < D; ++d) a += Ep[d] * rr[d];
+        }
         sc[r] = a;
     }
     float x[kMaxMlpIn];
@@ -792,12 +861,26 @@ __global__ void k_pair_bwd(
         for (int r = 0; r < 4; ++r) dx_sc[r] += g * row[sc_off + r];
     }
     // Bilinear skip + MLP score input gradients.
+    float dot_er = 0.0f;
+    if (use_route) {
+        for (int d = 0; d < D; ++d) dot_er += Ep[d] * R[p * D + d];
+    }
     for (int r = 0; r < 4; ++r) {
         float gs = dl[r] + dx_sc[r];
         const float* dr = dirs + (s * 4 + r) * D;
         for (int d = 0; d < D; ++d) {
-            atomicAdd(&gE[p * D + d], gs * dr[d]);
+            float ge = gs * dr[d];
             atomicAdd(&d_dirs[(s * 4 + r) * D + d], gs * Ep[d]);
+            if (use_route) {
+                const float* rr = route_dirs + (s * 4 + r) * D;
+                ge += gs * rr[d];
+                atomicAdd(&d_route_dirs[(s * 4 + r) * D + d], gs * Ep[d]);
+            }
+            atomicAdd(&gE[p * D + d], ge);
+        }
+        if (use_route) {
+            for (int k = 0; k < kNEma; ++k)
+                dx_ema[k] += gs * route_mix[r * kRouteMix + k] * dot_er;
         }
     }
     // Half-life theta gradient through exact ema_grad / rw_grad.
@@ -854,15 +937,17 @@ static Param make_param(const std::string& name, std::vector<uint32_t> shape,
 }
 
 static void write_xxqf1(const std::string& path, int L, int E, int C, int D, int W, bool use_rw,
-                        const std::vector<Param*>& params, const std::vector<float>& rank_log) {
+                        bool use_route, const std::vector<Param*>& params,
+                        const std::vector<float>& rank_log) {
     std::vector<uint8_t> payload;
     auto push_bytes = [&](const void* ptr, size_t n) {
         const auto* b = static_cast<const uint8_t*>(ptr);
         payload.insert(payload.end(), b, b + n);
     };
-    uint32_t flags = use_rw ? 1u : 0u;
+    uint32_t flags = (use_rw ? 1u : 0u) | (use_route ? 2u : 0u);
+    uint32_t version = use_route ? 3u : kModelVersion;
     uint32_t n_tensors = (uint32_t)params.size() + 2;
-    uint32_t u_hdr[8] = {kModelVersion, (uint32_t)L, (uint32_t)E, (uint32_t)C, (uint32_t)D,
+    uint32_t u_hdr[8] = {version, (uint32_t)L, (uint32_t)E, (uint32_t)C, (uint32_t)D,
                          (uint32_t)W, (uint32_t)kNTopic, flags};
     float f_hdr[6] = {kHlMin, kHlMax, 1.0f, 0.25f, 0.05f, 0.0f};
     push_bytes(u_hdr, sizeof(u_hdr));
@@ -920,7 +1005,7 @@ static void load_xxqf2_init(const std::string& path, const std::vector<Param*>& 
     std::memcpy(u_hdr, buf.data() + pos, sizeof(u_hdr)); pos += sizeof(u_hdr);
     std::memcpy(f_hdr, buf.data() + pos, sizeof(f_hdr)); pos += sizeof(f_hdr);
     std::memcpy(&n_t, buf.data() + pos, 4); pos += 4;
-    if (u_hdr[0] != kModelVersion) { std::fprintf(stderr, "bad --init version %u\n", u_hdr[0]); std::exit(1); }
+    if (u_hdr[0] != 2 && u_hdr[0] != 3) { std::fprintf(stderr, "bad --init version %u\n", u_hdr[0]); std::exit(1); }
     for (uint32_t i = 0; i < n_t; ++i) {
         uint16_t nlen; uint8_t ndim;
         std::memcpy(&nlen, buf.data() + pos, 2); ndim = buf[pos + 2]; pos += 4;
@@ -961,6 +1046,7 @@ int main(int argc, char** argv) {
     int steps = 6000, S = 16, warm = 192, seg_len = 768, decide_every = 4;
     int D = 64, W = 64, eval_every = 500, seed = 0, val_step = 8;
     bool use_rw = false;
+    bool use_route = false;
     float lr = 1.5e-3f;
     float rw_w_h[4] = {0.25f, 0.25f, 1.0f, 1.0f};
 
@@ -979,6 +1065,7 @@ int main(int argc, char** argv) {
         else if (a == "--embed-dim" && i + 1 < argc) D = std::atoi(argv[++i]);
         else if (a == "--width" && i + 1 < argc) W = std::atoi(argv[++i]);
         else if (a == "--use-rw") use_rw = true;
+        else if (a == "--use-route") use_route = true;
         else if (a == "--lr" && i + 1 < argc) lr = std::strtof(argv[++i], nullptr);
         else if (a == "--eval-every" && i + 1 < argc) eval_every = std::atoi(argv[++i]);
         else if (a == "--seed" && i + 1 < argc) seed = std::atoi(argv[++i]);
@@ -1061,6 +1148,20 @@ int main(int argc, char** argv) {
     Param pf2w = make_param("film_c2.weight", {(uint32_t)(2 * W), (uint32_t)W}, f2w);
     Param pf2b = make_param("film_c2.bias", {(uint32_t)(2 * W)}, f2b);
     std::vector<Param*> all_params = {&pE,&pb,&pU,&pth,&pM0,&pmb0,&pM2,&pmb2,&pM4,&pmb4,&pf1w,&pf1b,&pf2w,&pf2b};
+    Param pR{}, prm{};
+    if (use_route) {
+        std::vector<float> r_init = rand_init(rng, (size_t)P * D, 1.0f / std::sqrt((float)D));
+        pR = make_param("R", {(uint32_t)P, (uint32_t)D}, r_init, 1e-4f);
+        std::vector<float> mix_init((size_t)kNRanges * kRouteMix, 0.0f);
+        for (int r = 0; r < kNRanges; ++r) {
+            // start slightly favouring recent EMAs + current window; training learns the mix
+            const float base[kRouteMix] = {0.25f, 0.20f, 0.15f, 0.10f, 0.05f, 0.25f};
+            for (int k = 0; k < kRouteMix; ++k) mix_init[r * kRouteMix + k] = base[k];
+        }
+        prm = make_param("route_mix", {kNRanges, kRouteMix}, mix_init, 1e-4f);
+        all_params.push_back(&pR);
+        all_params.push_back(&prm);
+    }
     if (!init_path.empty()) load_xxqf2_init(init_path, all_params);
 
     float *d_alpha = nullptr, *d_topic_step = nullptr, *d_rw_w = nullptr;
@@ -1080,7 +1181,7 @@ int main(int argc, char** argv) {
         int32_t *last_use=nullptr,*clock_s=nullptr,*t_arr=nullptr;
         uint8_t *active=nullptr,*valid=nullptr;
         float *topic_avg=nullptr,*topic_shift=nullptr,*ctx=nullptr,*shared_in=nullptr;
-        float *dirs=nullptr,*d_dirs=nullptr,*f1_h=nullptr,*fg=nullptr,*dfg=nullptr;
+        float *dirs=nullptr,*d_dirs=nullptr,*route_dirs=nullptr,*d_route_dirs=nullptr,*f1_h=nullptr,*fg=nullptr,*dfg=nullptr;
         float *tgt=nullptr,*z0=nullptr,*h0=nullptr,*h1=nullptr,*dlogits=nullptr;
         float *loss_s=nullptr,*loss_c=nullptr;
         void alloc(int s_, int p_, int c_, int d_, int w_, bool rw_, bool bwd_) {
@@ -1097,9 +1198,11 @@ int main(int argc, char** argv) {
             mf(topic_avg, (size_t)S*kNTopic*C); mf(topic_shift, (size_t)S*kNTopic);
             mf(ctx, (size_t)S*C); mf(shared_in, (size_t)S*(kNTopic+2));
             mf(dirs, (size_t)S*4*D); mf(f1_h, (size_t)S*W); mf(fg, (size_t)S*2*W);
+            mf(route_dirs, (size_t)S*4*D);
             mf(tgt, (size_t)S*P*4); mf(loss_s, 4); mf(loss_c, 4);
             if (bwd) {
                 mf(d_dirs, (size_t)S*4*D); mf(dfg, (size_t)S*2*W);
+                mf(d_route_dirs, (size_t)S*4*D);
                 mf(z0, (size_t)S*P*W); mf(h0, (size_t)S*P*W); mf(h1, (size_t)S*P*W);
                 mf(dlogits, (size_t)S*P*4);
             }
@@ -1141,6 +1244,10 @@ int main(int argc, char** argv) {
             sb.ema, sb.ema_g, sb.rw_ema, sb.rw_g, sb.last_use, sb.share, sb.last_rw);
         k_standardize_and_topic<<<sb.S, 256>>>(sb.S, C, sb.t_arr, sb.active,
             tab.hidden, tab.has_h, d_topic_step, sb.ctx, sb.topic_avg, sb.topic_shift);
+        if (use_route) {
+            k_route_dirs_fwd<<<dim3(sb.S, kNRanges), 128>>>(sb.S, P, D, sb.ema, sb.share,
+                prm.d, pR.d, sb.route_dirs);
+        }
     };
 
     auto eval_val = [&]() -> std::pair<float, std::vector<float>> {
@@ -1168,7 +1275,8 @@ int main(int argc, char** argv) {
                 k_film_fwd<<<1, 128>>>(1, C, W, va_sb.ctx, pf1w.d, pf1b.d, pf2w.d, pf2b.d, va_sb.f1_h, va_sb.fg);
                 k_pair_fwd<<<(P + 255) / 256, 256>>>(1, P, E, D, W, mlp_in, use_rw ? 1 : 0,
                     va_sb.ema, va_sb.rw_ema, va_sb.last_use, va_sb.share, va_sb.last_rw, va_sb.clock_s,
-                    va_tab.rank_log, va_sb.shared_in, va_sb.dirs, pE.d, pb.d, va_sb.fg,
+                    va_tab.rank_log, va_sb.shared_in, va_sb.dirs, va_sb.route_dirs, use_route ? 1 : 0,
+                    pE.d, pb.d, va_sb.fg,
                     pM0.d, pmb0.d, pM2.d, pmb2.d, pM4.d, pmb4.d, va_sb.tgt, va_sb.valid,
                     d_rw_w, 1.0f, nullptr, nullptr, nullptr, nullptr, va_sb.loss_s, va_sb.loss_c, nullptr, 0);
             }
@@ -1243,6 +1351,7 @@ int main(int argc, char** argv) {
         ck(cudaMemset(tr_sb.loss_s, 0, 16), "zls");
         ck(cudaMemset(tr_sb.loss_c, 0, 16), "zlc");
         ck(cudaMemset(tr_sb.d_dirs, 0, (size_t)S * 4 * D * 4), "zdd");
+        if (use_route) ck(cudaMemset(tr_sb.d_route_dirs, 0, (size_t)S * 4 * D * 4), "zddr");
         ck(cudaMemset(tr_sb.dfg, 0, (size_t)S * 2 * W * 4), "zdfg");
         ck(cudaMemcpy(tr_sb.t_arr, h_t.data(), S * 4, cudaMemcpyHostToDevice), "t_cur");
         ck(cudaMemcpy(tr_sb.active, h_use.data(), S, cudaMemcpyHostToDevice), "use");
@@ -1255,16 +1364,25 @@ int main(int argc, char** argv) {
         k_film_fwd<<<S, 128>>>(S, C, W, tr_sb.ctx, pf1w.d, pf1b.d, pf2w.d, pf2b.d, tr_sb.f1_h, tr_sb.fg);
         k_pair_fwd<<<(S * P + 255) / 256, 256>>>(S, P, E, D, W, mlp_in, use_rw ? 1 : 0,
             tr_sb.ema, tr_sb.rw_ema, tr_sb.last_use, tr_sb.share, tr_sb.last_rw, tr_sb.clock_s,
-            tr_tab.rank_log, tr_sb.shared_in, tr_sb.dirs, pE.d, pb.d, tr_sb.fg,
+            tr_tab.rank_log, tr_sb.shared_in, tr_sb.dirs, tr_sb.route_dirs, use_route ? 1 : 0,
+            pE.d, pb.d, tr_sb.fg,
             pM0.d, pmb0.d, pM2.d, pmb2.d, pM4.d, pmb4.d, tr_sb.tgt, tr_sb.valid,
             d_rw_w, inv_denom, tr_sb.z0, tr_sb.h0, tr_sb.h1, tr_sb.dlogits,
             tr_sb.loss_s, tr_sb.loss_c, tr_sb.d_dirs, 1);
         k_pair_bwd<<<(S * P + 255) / 256, 256>>>(S, P, E, D, W, mlp_in, use_rw ? 1 : 0,
             tr_sb.ema, tr_sb.ema_g, tr_sb.rw_ema, tr_sb.rw_g, tr_sb.last_use, tr_sb.share,
             tr_sb.last_rw, tr_sb.clock_s, tr_tab.rank_log, tr_sb.shared_in, tr_sb.dirs,
+            tr_sb.route_dirs, pR.d, prm.d, use_route ? 1 : 0,
             pE.d, tr_sb.fg, pM0.d, pM2.d, pM4.d, tr_sb.z0, tr_sb.h0, tr_sb.h1, tr_sb.dlogits,
-            pth.d, pE.g, pb.g, pM0.g, pmb0.g, pM2.g, pmb2.g, pM4.g, pmb4.g, tr_sb.dfg, tr_sb.d_dirs, pth.g);
+            pth.d, pE.g, pb.g, pM0.g, pmb0.g, pM2.g, pmb2.g, pM4.g, pmb4.g, tr_sb.dfg,
+            tr_sb.d_dirs, tr_sb.d_route_dirs, pth.g);
         k_dirs_bwd_U<<<dim3((C * D + 255) / 256, 4), 256>>>(S, C, D, tr_sb.ctx, tr_sb.d_dirs, pU.g);
+        if (use_route) {
+            k_route_dirs_bwd_R<<<((P * D + 255) / 256), 256>>>(S, P, D, tr_sb.ema, tr_sb.share,
+                prm.d, tr_sb.d_route_dirs, pR.g);
+            k_route_dirs_bwd_mix<<<dim3(S, kNRanges), 256>>>(S, P, D, tr_sb.ema, tr_sb.share,
+                pR.d, tr_sb.d_route_dirs, prm.g);
+        }
         k_film_bwd<<<(std::max(2 * W, W) + 127) / 128, 128>>>(S, C, W, tr_sb.ctx, tr_sb.f1_h, pf2w.d,
             tr_sb.dfg, pf1w.g, pf1b.g, pf2w.g, pf2b.g);
 
@@ -1302,7 +1420,7 @@ int main(int argc, char** argv) {
             if (vl < best_val) {
                 best_val = vl;
                 best_r = pr;
-                write_xxqf1(out_path, L, E, C, D, W, use_rw, all_params, rank_log);
+                write_xxqf1(out_path, L, E, C, D, W, use_rw, use_route, all_params, rank_log);
             }
         }
     }
