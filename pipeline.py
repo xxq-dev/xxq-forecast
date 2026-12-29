@@ -58,6 +58,8 @@ def main():
     ap.add_argument("--streams", type=int, default=16)
     ap.add_argument("--min-gain", type=float, default=0.00025, help="stop if val BCE improves less than this")
     ap.add_argument("--skip-collect", action="store_true")
+    ap.add_argument("--use-route", action="store_true",
+                    help="train XXQF1 v3 with route co-occurrence features")
     args = ap.parse_args()
 
     work = Path(args.work_dir).resolve()
@@ -87,12 +89,14 @@ def main():
              "--model", args.model, "--out", str(test_tr), "--max-new", str(args.max_new)])
 
     # Stage 1 pretrain once on expanded multi-repo prefill corpus.
-    stage1 = models / "v2_stage1.xxqf1"
+    ver = "v3" if args.use_route else "v2"
+    route_flag = ["--use-route"] if args.use_route else []
+    stage1 = models / f"{ver}_stage1.xxqf1"
     if not stage1.is_file():
         out = run([
             str(trainer), "--train", f"pf:{pf_tr}:2", "--val", str(val_tr), "--out", str(stage1),
             "--steps", str(args.steps_pt), "--streams", str(args.streams), "--eval-every", "500",
-            "--lr", "1.5e-3", "--range-weights", "1.0,1.0,1.0,0.5",
+            "--lr", "1.5e-3", "--range-weights", "1.0,1.0,1.0,0.5", *route_flag,
         ], capture=True)
         bv, br = parse_best(out)
         print(f"[stage1] best val={bv:.5f} R={br}", flush=True)
@@ -120,13 +124,13 @@ def main():
         dec_w = 0.85 / n_dec
         weights = ",".join([f"{dec_w:.5f}"] * n_dec + ["0.15"])
 
-        out_m = models / f"v2_r{r}.xxqf1"
+        out_m = models / f"{ver}_r{r}.xxqf1"
         steps_r = args.steps_ft + r * 500
         out = run([
             str(trainer), "--train", *train_specs, "--weights", weights,
             "--val", str(val_tr), "--init", str(stage1), "--out", str(out_m),
             "--steps", str(steps_r), "--streams", str(args.streams), "--eval-every", "500",
-            "--lr", "6e-4", "--range-weights", "1.0,1.0,1.0,0.5",
+            "--lr", "6e-4", "--range-weights", "1.0,1.0,1.0,0.5", *route_flag,
         ], capture=True)
         bv, br = parse_best(out)
         sim_v = eval_sim(py, val_tr, round_files[0], out_m)
