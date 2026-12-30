@@ -39,15 +39,10 @@ def auc_ap(scores: np.ndarray, labels: np.ndarray) -> tuple[float, float]:
     return float(auc), ap
 
 
-def per_window_metrics(q: np.ndarray, y: np.ndarray, labels: np.ndarray):
-    auc, ap = auc_ap(q, labels)
-    return auc, ap
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--trace', required=True)
-    ap.add_argument('--model', default='/home/e0u/Projects/xxq-dev/xxq-forecast-work/models/best.xxqf1')
+    ap.add_argument('--model', required=True)
     ap.add_argument('--warm', type=int, default=192)
     ap.add_argument('--step', type=int, default=1)
     ap.add_argument('--auc-step', type=int, default=8)

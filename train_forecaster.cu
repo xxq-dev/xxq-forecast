@@ -146,7 +146,19 @@ static inline uint16_t f32_to_f16_h(float f) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
 }
 
-static HostTrace load_xxqtrc(const std::string& name, const std::string& path, int group_rows) {
+static void read_trace_dims(const std::string& path, int& L, int& E, int& C) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); std::exit(1); }
+    char magic[8]; uint32_t hdr[6];
+    if (std::fread(magic, 1, 8, f) != 8 || std::memcmp(magic, kTrcMagic, 8) != 0 ||
+        std::fread(hdr, 4, 6, f) != 6 || hdr[0] != 1) {
+        std::fprintf(stderr, "bad XXQTRC1 header in %s\n", path.c_str()); std::exit(1);
+    }
+    std::fclose(f);
+    L = (int)hdr[1]; E = (int)hdr[2]; C = (int)hdr[4];
+}
+
+static HostTrace load_xxqtrc(const std::string& name, const std::string& path, int group_rows, bool keep_wsum = true) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); std::exit(1); }
     char magic[8]; uint32_t hdr[6];
@@ -228,7 +240,7 @@ static HostTrace load_xxqtrc(const std::string& name, const std::string& path, i
         for (int p : uniq) {
             tr.ids.push_back((uint16_t)p);
             tr.counts.push_back((uint8_t)std::min(255, cnt[(size_t)p]));
-            tr.wsum.push_back(f32_to_f16_h(ws[(size_t)p]));
+            if (keep_wsum) tr.wsum.push_back(f32_to_f16_h(ws[(size_t)p]));
         }
         tr.ptr.push_back((int64_t)tr.ids.size());
     }
@@ -296,6 +308,54 @@ struct GpuTable {
         ck(cudaMemcpy(hidden, hh.data(), hh.size() * 2, cudaMemcpyHostToDevice), "hidden h2d");
         up(rows, hr); up(new_req, hn); up(has_h, hhh); up(end, hend); up(req_start, hrs);
         up(rank_log, h_rank);
+    }
+    void begin_stream(int nw, int64_t nnz_, int P, int C, bool rw) {
+        n_pairs = P; ctx_dim = C; n_windows = nw; nnz = nnz_;
+        meta.clear();
+        size_t nnz_u = (size_t)std::max<int64_t>(1, nnz_);
+        ck(cudaMalloc(&ptr, (size_t)(nw + 1) * sizeof(int64_t)), "stream ptr");
+        ck(cudaMalloc(&ids, nnz_u * sizeof(uint16_t)), "stream ids");
+        ck(cudaMalloc(&counts, nnz_u * sizeof(uint8_t)), "stream counts");
+        if (rw) ck(cudaMalloc(&wsum, nnz_u * sizeof(__half)), "stream wsum"); else wsum = nullptr;
+        ck(cudaMalloc(&hidden, (size_t)std::max(1, nw) * (size_t)C * 2), "stream hidden");
+        ck(cudaMalloc(&rows, (size_t)std::max(1, nw) * sizeof(int32_t)), "stream rows");
+        ck(cudaMalloc(&new_req, (size_t)std::max(1, nw)), "stream new_req");
+        ck(cudaMalloc(&has_h, (size_t)std::max(1, nw)), "stream has_h");
+        ck(cudaMalloc(&end, (size_t)std::max(1, nw) * sizeof(int32_t)), "stream end");
+        ck(cudaMalloc(&req_start, (size_t)std::max(1, nw) * sizeof(int32_t)), "stream req_start");
+        ck(cudaMalloc(&rank_log, (size_t)P * sizeof(float)), "stream rank_log");
+    }
+    void upload_chunk(const HostTrace& t, int off, int64_t base, bool rw) {
+        int nw = t.n_windows();
+        int64_t nnz_t = (int64_t)t.ids.size();
+        std::vector<int64_t> hp((size_t)nw + 1);
+        for (int i = 0; i < nw; ++i) hp[(size_t)i] = t.ptr[(size_t)i] + base;
+        hp[(size_t)nw] = base + nnz_t;
+        ck(cudaMemcpy(ptr + off, hp.data(), ((size_t)nw + 1) * sizeof(int64_t), cudaMemcpyHostToDevice), "stream ptr");
+        ck(cudaMemcpy(ids + base, t.ids.data(), (size_t)nnz_t * sizeof(uint16_t), cudaMemcpyHostToDevice), "stream ids");
+        ck(cudaMemcpy(counts + base, t.counts.data(), (size_t)nnz_t * sizeof(uint8_t), cudaMemcpyHostToDevice), "stream counts");
+        if (rw && nnz_t > 0)
+            ck(cudaMemcpy(wsum + base, t.wsum.data(), (size_t)nnz_t * sizeof(__half), cudaMemcpyHostToDevice), "stream wsum");
+        if (nw > 0)
+            ck(cudaMemcpy(hidden + (size_t)off * (size_t)ctx_dim, t.hidden.data(), (size_t)nw * (size_t)ctx_dim * 2, cudaMemcpyHostToDevice), "stream hidden");
+        ck(cudaMemcpy(rows + off, t.rows.data(), (size_t)nw * sizeof(int32_t), cudaMemcpyHostToDevice), "stream rows");
+        ck(cudaMemcpy(new_req + off, t.new_req.data(), (size_t)nw, cudaMemcpyHostToDevice), "stream newreq");
+        ck(cudaMemcpy(has_h + off, t.has_h.data(), (size_t)nw, cudaMemcpyHostToDevice), "stream hash");
+        std::vector<int32_t> hend((size_t)nw), hrs((size_t)nw);
+        int cur_rs = off;
+        for (int i = 0; i < nw; ++i) {
+            if (t.new_req[(size_t)i]) cur_rs = off + i;
+            hend[(size_t)i] = off + nw;
+            hrs[(size_t)i] = cur_rs;
+        }
+        if (nw > 0) {
+            ck(cudaMemcpy(end + off, hend.data(), (size_t)nw * sizeof(int32_t), cudaMemcpyHostToDevice), "stream end");
+            ck(cudaMemcpy(req_start + off, hrs.data(), (size_t)nw * sizeof(int32_t), cudaMemcpyHostToDevice), "stream req");
+        }
+        meta.push_back({t.name, off, nw});
+    }
+    void upload_rank(const std::vector<float>& h_rank) {
+        ck(cudaMemcpy(rank_log, h_rank.data(), h_rank.size() * sizeof(float), cudaMemcpyHostToDevice), "stream rank");
     }
     void free_all() {
         for (void* p : {(void*)ptr,(void*)ids,(void*)counts,(void*)wsum,(void*)hidden,
@@ -1101,37 +1161,52 @@ int main(int argc, char** argv) {
     }
     if (W > kMaxWidth) { std::fprintf(stderr, "width > %d\n", kMaxWidth); return 2; }
 
-    std::vector<HostTrace> tr_host;
+    struct TrainSpec { std::string name, path; int grp; };
+    std::vector<TrainSpec> specs;
+    specs.reserve(train_specs.size());
     for (const auto& sp : train_specs) {
         auto [name, pg] = parse_spec(sp);
-        auto t = load_xxqtrc(name, pg.first, pg.second);
-        std::printf("loaded train %s: %d windows, %zu nnz (group=%d)\n", name.c_str(), t.n_windows(), t.ids.size(), pg.second);
-        tr_host.push_back(std::move(t));
+        specs.push_back({name, pg.first, pg.second});
     }
-    HostTrace val_host = load_xxqtrc("val", val_path, 1);
-    std::printf("loaded val: %d windows, %zu nnz\n", val_host.n_windows(), val_host.ids.size());
-    std::fflush(stdout);
-
-    const int L = tr_host[0].n_layers, E = tr_host[0].n_experts, P = L * E, C = tr_host[0].hidden_dim;
+    int L = 0, E = 0, C = 0;
+    read_trace_dims(specs[0].path, L, E, C);
+    const int P = L * E;
+    // Pass 1: per-trace streaming load -> popularity counts + total sizes; only one HostTrace alive.
+    std::vector<int> order((size_t)P);
+    std::vector<double> pop((size_t)P, 0.0);
+    int total_w = 0; int64_t total_nnz = 0;
+    for (const auto& sp : specs) {
+        auto t = load_xxqtrc(sp.name, sp.path, sp.grp, use_rw);
+        if (t.n_layers != L || t.n_experts != E || t.hidden_dim != C) {
+            std::fprintf(stderr, "trace dimension mismatch in %s\n", sp.path.c_str()); std::exit(1);
+        }
+        total_w += t.n_windows(); total_nnz += (int64_t)t.ids.size();
+        for (size_t i = 0; i < t.ids.size(); ++i) pop[(size_t)t.ids[i]] += t.counts[i];
+        std::fprintf(stderr, "scanned train %s: %d windows, %zu nnz (group=%d)\n", sp.name.c_str(), t.n_windows(), t.ids.size(), sp.grp);
+    }
     const int n_pair_feat = kNEma + 4 + (use_rw ? kNEma + 1 : 0);
     const int n_own = n_pair_feat + kNRanges;
     const int mlp_in = n_own + kNTopic + 2;
-
-    // Popularity rank strictly from training traces (zero val leakage).
-    std::vector<double> pop((size_t)P, 0.0);
-    for (const auto& t : tr_host) {
-        for (size_t i = 0; i < t.ids.size(); ++i) pop[t.ids[i]] += t.counts[i];
-    }
-    std::vector<int> order((size_t)P);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pop[a] > pop[b]; });
     std::vector<float> rank_log((size_t)P);
     for (int r = 0; r < P; ++r) rank_log[(size_t)order[(size_t)r]] = std::log1p((float)r);
 
     GpuTable tr_tab, va_tab;
-    tr_tab.upload(tr_host, rank_log);
+    tr_tab.begin_stream(total_w, total_nnz, P, C, use_rw);
+    int off_cur = 0; int64_t base_cur = 0;
+    // Pass 2: upload each trace into preallocated device table, freeing host trace after each.
+    for (const auto& sp : specs) {
+        auto t = load_xxqtrc(sp.name, sp.path, sp.grp, use_rw);
+        tr_tab.upload_chunk(t, off_cur, base_cur, use_rw);
+        std::fprintf(stderr, "uploaded train %s: %d windows, %zu nnz (group=%d)\n", sp.name.c_str(), t.n_windows(), t.ids.size(), sp.grp);
+        off_cur += t.n_windows(); base_cur += (int64_t)t.ids.size();
+    }
+    tr_tab.upload_rank(rank_log);
+    HostTrace val_host = load_xxqtrc("val", val_path, 1);
+    std::printf("loaded val: %d windows, %zu nnz\n", val_host.n_windows(), val_host.ids.size());
+    std::fflush(stdout);
     va_tab.upload({val_host}, rank_log);
-    tr_host.clear(); tr_host.shrink_to_fit();
 
     std::mt19937 rng((uint32_t)seed + 1337u);
     auto u_xavier = std::sqrt(6.0f / (float)(kNRanges * C + D));
