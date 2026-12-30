@@ -215,7 +215,10 @@ def run_jobs(xxq_dir: Path, model_dir: str, out: Path, manifest_p: Path, max_con
         "--max-context", str(max_context),
         "--mtp", str(mtp),
         "--no-warmup", "--no-vision",
+        "--trace", str(out),
     ]
+    if dump_prefill:
+        cmd.append("--trace-prefill")
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env)
     assert proc.stdin and proc.stdout
     try:
